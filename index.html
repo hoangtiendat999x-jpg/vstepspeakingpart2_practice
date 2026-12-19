@@ -856,19 +856,47 @@ Which option do you think is the best? Why?</p>
         }
         function saveRecordingToDB(questionId, blob, transcript = null) {
             return new Promise((resolve, reject) => {
-                if (!db) return reject("DB chưa sẵn sàng");
-                const transaction = db.transaction([STORE_NAME], 'readwrite');
-                const store = transaction.objectStore(STORE_NAME);
-                const record = {
-                    id: questionId + '_' + Date.now(),
-                    questionId: questionId,
-                    blob: blob,
-                    transcript: transcript,
-                    timestamp: Date.now()
-                };
-                const request = store.add(record);
-                request.onsuccess = () => resolve(record);
-                request.onerror = (e) => reject(e);
+                if (!db) return resolve(null);
+                let settled = false;
+                const timer = setTimeout(() => {
+                    if (!settled) {
+                        settled = true;
+                        console.warn("IndexedDB lưu quá lâu, bỏ qua để không treo giao diện.");
+                        resolve(null);
+                    }
+                }, 2500);
+                try {
+                    const transaction = db.transaction([STORE_NAME], 'readwrite');
+                    const store = transaction.objectStore(STORE_NAME);
+                    const record = {
+                        id: questionId + '_' + Date.now(),
+                        questionId: questionId,
+                        blob: blob,
+                        transcript: transcript,
+                        timestamp: Date.now()
+                    };
+                    const request = store.add(record);
+                    request.onsuccess = () => {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timer);
+                            resolve(record);
+                        }
+                    };
+                    request.onerror = (e) => {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timer);
+                            reject(e);
+                        }
+                    };
+                } catch (err) {
+                    if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        reject(err);
+                    }
+                }
             });
         }
 
@@ -986,75 +1014,25 @@ Choose the best option and explain your reasons?`,
         let isReviewMode = false;
         window.isGraded = false;
 
-        // Lưu ghi chú và thời lượng nói từng câu (để nén gửi lên GAS khi nộp bài)
         const questionNotes = {};
-        const questionDurations = {}; // giây đã nói của từng câu
-        const questionTranscripts = {}; // { [qNum]: [{ text, isMispronounced, reason }] }
-        const questionAudioBlobs = {}; // Lưu Blob âm thanh trong bộ nhớ để gửi kèm khi nộp bài
-        const remoteAudioFileIds = {}; // { [qNum]: driveFileId } khi giáo viên xem lại bài
-        const remoteAudioCache = {};   // { [qNum]: objectUrl } cache âm thanh đã tải về cho giáo viên
-        let currentRecordStartTime = 0;
-
-        // Dữ liệu đánh giá của giáo viên theo từng câu (HTML hỗ trợ highlight nhiều màu)
-        const teacherFeedbacks = {}; // { [qNum]: htmlString }
+        const questionDurations = {};
+        const questionTranscripts = {};
+        const questionAudioBlobs = {};
+        const remoteAudioFileIds = {};
+        const remoteAudioCache = {};
+        const teacherFeedbacks = {};
         let currentSubmissionId = '';
         let isStudentFeedbackView = false;
+        let feedbackChannel = null;
         let feedbackSyncTimer = null;
         let feedbackPollTimer = null;
-        let feedbackChannel = null;
         let isSyncingFeedback = false;
+        let currentRecordStartTime = 0;
 
-        // Dữ liệu cố định tại thời điểm nộp bài & bản ghi âm luyện tập lại sau khi nộp
         let submittedSnapshot = null;
-        const practiceRecordings = {}; // { [qNum]: { url, duration, transcript } } - chỉ dùng nghe lại, không gửi nộp
+        const practiceRecordings = {};
         let isPracticeReRecord = false;
         let isReRecording = false;
-
-        // Chuyển đổi Audio Blob sang Base64 để gửi lên Google Apps Script
-        function blobToBase64(blob) {
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onloadend = () => {
-                    const dataUrl = reader.result || '';
-                    const base64 = String(dataUrl).split(',')[1] || '';
-                    resolve(base64);
-                };
-                reader.onerror = reject;
-                reader.readAsDataURL(blob);
-            });
-        }
-
-        // Chuyển đổi Base64 từ Google Drive sang Blob URL để phát trong thẻ <audio>
-        function base64ToBlobUrl(base64, mimeType = 'audio/webm') {
-            const binaryStr = atob(base64);
-            const len = binaryStr.length;
-            const bytes = new Uint8Array(len);
-            for (let i = 0; i < len; i++) {
-                bytes[i] = binaryStr.charCodeAt(i);
-            }
-            const blob = new Blob([bytes], { type: mimeType });
-            return URL.createObjectURL(blob);
-        }
-
-        // Tải âm thanh của học viên từ Google Apps Script theo từng câu khi giáo viên xem bài
-        async function fetchRemoteAudioForQuestion(qNum) {
-            if (remoteAudioCache[qNum]) return remoteAudioCache[qNum];
-            const fileId = remoteAudioFileIds[qNum];
-            if (!fileId || !GAS_WEB_APP_URL) return null;
-
-            try {
-                const res = await fetch(`${GAS_WEB_APP_URL}?action=getAudio&fileId=${encodeURIComponent(fileId)}`);
-                const json = await res.json();
-                if (json && json.status === 'success' && json.base64) {
-                    const blobUrl = base64ToBlobUrl(json.base64, json.mimeType || 'audio/webm');
-                    remoteAudioCache[qNum] = blobUrl;
-                    return blobUrl;
-                }
-            } catch (err) {
-                console.error('Lỗi tải âm thanh từ máy chủ:', err);
-            }
-            return null;
-        }
 
         // ================== NHẬN DIỆN GIỌNG NÓI, NGẮT DẤU CÂU & PHÁT HIỆN PHÁT ÂM SAI ==================
         const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1064,7 +1042,6 @@ Choose the best option and explain your reasons?`,
         let latestInterimText = '';
         let lastSpeechResultTime = 0;
 
-        // Các từ dễ bị nhận diện nhầm do phát âm sai phổ biến theo 6 chủ đề VSTEP
         const COMMON_MISPRONUNCIATION_MAP = {
             'bitch': 'beach',
             'peach': 'beach',
@@ -1096,6 +1073,16 @@ Choose the best option and explain your reasons?`,
             return String(word || '').toLowerCase().replace(/[^a-z0-9'-]/g, '');
         }
 
+        function escapeHtml(str) {
+            const amp = String.fromCharCode(38);
+            return String(str)
+                .replace(/&/g, amp + 'amp;')
+                .replace(/</g, amp + 'lt;')
+                .replace(/>/g, amp + 'gt;')
+                .replace(/"/g, amp + 'quot;')
+                .replace(/'/g, amp + '#39;');
+        }
+
         function setPunctuationBadge(text, isLoading = false) {
             const badge = document.getElementById('transcript-punct-badge');
             if (!badge) return;
@@ -1110,539 +1097,42 @@ Choose the best option and explain your reasons?`,
             badge.classList.remove('hidden');
         }
 
-        // Tính khoảng cách chỉnh sửa (Levenshtein) để so khớp từ nghe nhầm với từ khóa chủ đề
-        function levenshteinDistance(a, b) {
-            const s1 = String(a || '');
-            const s2 = String(b || '');
-            const m = s1.length;
-            const n = s2.length;
-            if (m === 0) return n;
-            if (n === 0) return m;
-            const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-            for (let i = 0; i <= m; i++) dp[i][0] = i;
-            for (let j = 0; j <= n; j++) dp[0][j] = j;
-            for (let i = 1; i <= m; i++) {
-                for (let j = 1; j <= n; j++) {
-                    const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-                    dp[i][j] = Math.min(
-                        dp[i - 1][j] + 1,
-                        dp[i][j - 1] + 1,
-                        dp[i - 1][j - 1] + cost
-                    );
-                }
-            }
-            return dp[m][n];
-        }
-
-        // Trích xuất các từ khóa quan trọng từ đề bài hiện tại
-        function getTopicKeywords(qNum) {
-            const q = questionsData[String(qNum || activeQNum)];
-            if (!q) return [];
-            const text = (q.tts || q.main || '').toLowerCase();
-            const tokens = text.match(/[a-z'-]+/g) || [];
-            return Array.from(new Set(tokens.filter(t => t.length >= 4 && !BASIC_STOP_WORDS.has(t))));
-        }
-
-        // Kiểm tra ngữ cảnh cục bộ: bắt các cụm từ sai nghĩa dù nhận diện giọng nói có độ tự tin cao
-        function applyContextualChecksLocal(words, qNum) {
-            if (!Array.isArray(words) || words.length === 0) return [];
-
-            const result = words.map(w => ({ ...w }));
-            const topicKeywords = getTopicKeywords(qNum);
-
-            const flagWord = (idx, suggestedWord, reason) => {
-                if (idx < 0 || idx >= result.length) return;
-                result[idx].isMispronounced = true;
-                result[idx].suggestedWord = suggestedWord;
-                result[idx].reason = reason;
-            };
-
-            const validTownModifiers = new Set([
-                'mountain', 'beach', 'small', 'big', 'local', 'home', 'quiet',
-                'peaceful', 'coastal', 'nearby', 'old', 'new', 'little', 'ancient',
-                'beautiful', 'lovely', 'this', 'that', 'the', 'a', 'my', 'your', 'in', 'to'
-            ]);
-
-            const misheardFreshWords = new Set([
-                'first', 'flesh', 'flash', 'press', 'french', 'trash', 'crash', 'bread', 'friend', 'breast', 'fetch', 'flex'
-            ]);
-
-            const misheardNounAfterTheOf = new Set([
-                'easy', 'busy', 'noisy', 'happy', 'angry', 'hungry', 'tired', 'stressful', 'healthy', 'dirty'
-            ]);
-
-            for (let i = 0; i < result.length; i++) {
-                const rawText = String(result[i].text || '');
-                const clean = normalizeWord(rawText);
-                const prevClean = i > 0 ? normalizeWord(result[i - 1].text) : '';
-                const nextClean = i < result.length - 1 ? normalizeWord(result[i + 1].text) : '';
-
-                // 1. Cụm "... town" (VD: "Martin town" -> "mountain town", "peach town" -> "beach town")
-                if (nextClean === 'town' && clean && !validTownModifiers.has(clean)) {
-                    const distMountain = levenshteinDistance(clean, 'mountain');
-                    const distBeach = levenshteinDistance(clean, 'beach');
-                    if (distMountain <= 4 && clean.startsWith('m')) {
-                        flagWord(i, 'mountain', `Không hợp nghĩa trong "${rawText} town" (gợi ý theo đề: "mountain")`);
-                    } else if (distBeach <= 3 && (clean.startsWith('b') || clean.startsWith('p'))) {
-                        flagWord(i, 'beach', `Không hợp nghĩa trong "${rawText} town" (gợi ý theo đề: "beach")`);
-                    }
-                }
-
-                // 2. Cụm "... air" (VD: "first air" / "flesh air" -> "fresh air")
-                if (nextClean === 'air' && misheardFreshWords.has(clean)) {
-                    flagWord(i, 'fresh', `Không hợp nghĩa trong "${rawText} air" (gợi ý: "fresh air")`);
-                }
-
-                // 3. Cụm "the [tính từ sai ngữ cảnh] of" (VD: "escape from the easy of the daily life")
-                if (prevClean === 'the' && nextClean === 'of' && misheardNounAfterTheOf.has(clean)) {
-                    const suggestion = clean === 'easy' ? 'stress / hustle' : 'danh từ phù hợp';
-                    flagWord(i, suggestion, `Từ "${rawText}" không hợp nghĩa trong cụm "the ${rawText} of" (có thể phát âm nhầm)`);
-                }
-
-                // 4. Cụm "trees options" -> "three options"
-                if ((clean === 'trees' || clean === 'tree' || clean === 'free') && (nextClean === 'options' || nextClean === 'option' || nextClean === 'choices')) {
-                    flagWord(i, 'three', `Không hợp nghĩa trong "${rawText} ${nextClean}" (gợi ý: "three")`);
-                }
-
-                // 5. Cụm "foreign rain" / "my rain" -> "friend"
-                if (['rain', 'brand', 'frame', 'french', 'trend'].includes(clean) && (['foreign', 'my', 'your', 'best', 'close', 'for'].includes(prevClean) || nextClean === 'is')) {
-                    flagWord(i, 'friend', `Từ "${rawText}" không hợp nghĩa trong câu (gợi ý: "friend")`);
-                }
-
-                // 6. Các cụm chủ đề VSTEP phổ biến khác
-                if (['snake', 'snakes', 'neck'].includes(clean) && (prevClean === 'healthy' || prevClean === 'some' || prevClean === 'bring')) {
-                    flagWord(i, 'snack', `Không hợp nghĩa trong cụm này (gợi ý: "snack")`);
-                }
-                if (['flour', 'flours', 'floor', 'floors'].includes(clean) && (prevClean === 'of' || prevClean === 'some' || prevClean === 'bring')) {
-                    flagWord(i, 'flowers', `Không hợp nghĩa trong cụm này (gợi ý: "flowers")`);
-                }
-                if (['kicks', 'kids', 'cats', 'guys', 'lights', 'nights'].includes(clean) && (prevClean === 'flying' || prevClean === 'fly')) {
-                    flagWord(i, 'kites', `Không hợp nghĩa trong "${prevClean} ${rawText}" (gợi ý: "kites")`);
-                }
-                if (['sit', 'seat', 'silly', 'sixty'].includes(clean) && prevClean === 'big') {
-                    flagWord(i, 'city', `Không hợp nghĩa trong "big ${rawText}" (gợi ý: "city")`);
-                }
-                if (['back', 'bag', 'bang', 'bench'].includes(clean) && prevClean === 'river') {
-                    flagWord(i, 'bank', `Không hợp nghĩa trong "river ${rawText}" (gợi ý: "bank")`);
-                }
-                if (['pants', 'pan', 'pans', 'pain', 'pains'].includes(clean) && (prevClean === 'colour' || prevClean === 'color')) {
-                    flagWord(i, 'pens', `Không hợp nghĩa trong "${prevClean} ${rawText}" (gợi ý: "pens")`);
-                }
-
-                // 6b. Phát hiện cụm 2 từ vô nghĩa do phát âm sai 1 từ bị ASR tách ra (VD: "and is through my mood" -> "improve")
-                const next2Clean = i < result.length - 2 ? normalizeWord(result[i + 2].text) : '';
-                const pairClean = `${clean} ${nextClean}`;
-
-                if (['is through', 'in through', 'it through', 'is true', 'in true', 'in prove', 'is prove', 'in proof', 'is proof'].includes(pairClean)) {
-                    const hasVerbContextBefore = ['and', 'to', 'can', 'will', 'would', 'should', 'could', 'also', 'help', 'helps', 'helping'].includes(prevClean);
-                    const hasObjectContextAfter = ['my', 'our', 'their', 'your', 'his', 'her', 'the', 'mood', 'health', 'life', 'quality', 'skills', 'english', 'relationship', 'relationships', 'memory', 'sleep'].includes(next2Clean);
-                    if (hasVerbContextBefore || hasObjectContextAfter) {
-                        const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa trong câu (gợi ý: "improve")`;
-                        flagWord(i, 'improve', reasonMsg);
-                        flagWord(i + 1, 'improve', reasonMsg);
-                    }
-                }
-
-                // Tổng quát: sau "and" là "is + giới từ/trạng từ vô nghĩa + my/our/their/your/the" khi trước đó là động từ nguyên mẫu (VD: "feel more relaxed and is through my mood")
-                if (
-                    prevClean === 'and' &&
-                    clean === 'is' &&
-                    ['through', 'true', 'proof', 'prove', 'from', 'into', 'onto', 'over', 'under', 'across'].includes(nextClean) &&
-                    ['my', 'our', 'their', 'your', 'his', 'her', 'the'].includes(next2Clean)
-                ) {
-                    const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa trong câu (có thể phát âm sai từ động từ)`;
-                    if (!result[i].isMispronounced) flagWord(i, 'động từ phù hợp', reasonMsg);
-                    if (!result[i + 1].isMispronounced) flagWord(i + 1, 'động từ phù hợp', reasonMsg);
-                }
-
-                // Các cặp 2 từ bị tách âm phổ biến khác
-                if (pairClean === 'in joy' && ['can', 'will', 'to', 'and', 'we', 'i', 'they', 'really', 'also'].includes(prevClean)) {
-                    const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa (gợi ý: "enjoy")`;
-                    flagWord(i, 'enjoy', reasonMsg);
-                    flagWord(i + 1, 'enjoy', reasonMsg);
-                }
-                if (['real lacks', 'real ask', 're lacks'].includes(pairClean)) {
-                    const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa (gợi ý: "relax")`;
-                    flagWord(i, 'relax', reasonMsg);
-                    flagWord(i + 1, 'relax', reasonMsg);
-                }
-                if (pairClean === 'in crease' && ['can', 'will', 'to', 'and', 'help', 'helps'].includes(prevClean)) {
-                    const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa (gợi ý: "increase")`;
-                    flagWord(i, 'increase', reasonMsg);
-                    flagWord(i + 1, 'increase', reasonMsg);
-                }
-                if (pairClean === 'for in' && ['friend', 'friends', 'people', 'country', 'countries', 'tourist', 'tourists'].includes(next2Clean)) {
-                    const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa (gợi ý: "foreign")`;
-                    flagWord(i, 'foreign', reasonMsg);
-                    flagWord(i + 1, 'foreign', reasonMsg);
-                }
-                if (['remote in', 'mount in', 'mound in', 'amount in', 'martin in', 'modern in', 'mortal in'].includes(pairClean) && next2Clean === 'town') {
-                    const reasonMsg = `Cụm "${rawText} ${result[i + 1].text}" không hợp nghĩa trước "town" (gợi ý: "mountain")`;
-                    flagWord(i, 'mountain', reasonMsg);
-                    flagWord(i + 1, 'mountain', reasonMsg);
-                }
-
-                // 7. Phát hiện tên riêng lạ giữa câu (do ASR tự viết hoa từ phát âm sai, VD: "Martin", "Siri")
-                const isMidSentenceCapitalized = i > 0 && !/[.?!]$/.test(String(result[i - 1].text || '')) && /^[A-Z][a-z]{2,}$/.test(rawText.replace(/[.,?!;:]+$/, ''));
-                if (isMidSentenceCapitalized && !ALLOWED_PROPER_NOUNS.has(clean) && !topicKeywords.includes(clean) && !result[i].isMispronounced) {
-                    let bestMatch = '';
-                    let bestDist = 99;
-                    for (const kw of topicKeywords) {
-                        const d = levenshteinDistance(clean, kw);
-                        if (d < bestDist) {
-                            bestDist = d;
-                            bestMatch = kw;
-                        }
-                    }
-                    if (bestMatch && bestDist <= 3) {
-                        flagWord(i, bestMatch, `Nghe thành tên riêng "${rawText}" không hợp đề bài (gợi ý: "${bestMatch}")`);
-                    } else {
-                        flagWord(i, 'từ đúng ngữ cảnh', `Nghe thành tên riêng "${rawText}" không phù hợp ngữ cảnh đoạn nói`);
-                    }
-                }
-            }
-
-            return result;
-        }
-
-        function analyzeRecognitionResult(result, pauseMs = 0) {
-            const alt0 = result[0];
-            if (!alt0 || !alt0.transcript) return [];
-
-            const rawWords = alt0.transcript.trim().split(/\s+/).filter(Boolean);
-            const confidence = typeof alt0.confidence === 'number' ? alt0.confidence : 0;
-            const alt1 = result.length > 1 ? result[1] : null;
-            const alt1WordsSet = alt1 && alt1.transcript
-                ? new Set(alt1.transcript.trim().split(/\s+/).map(normalizeWord))
-                : null;
-            const closeAlternative = alt1 && typeof alt1.confidence === 'number' && alt1.confidence > 0 &&
-                (confidence === 0 || Math.abs(confidence - alt1.confidence) < 0.14);
-
-            return rawWords.map((word, idx) => {
-                const clean = normalizeWord(word);
-                let isMispronounced = false;
-                let reason = '';
-
-                if (COMMON_MISPRONUNCIATION_MAP[clean]) {
-                    isMispronounced = true;
-                    reason = `Có thể phát âm nhầm (gợi ý: "${COMMON_MISPRONUNCIATION_MAP[clean]}")`;
-                } else if (confidence > 0 && confidence < 0.68) {
-                    if (alt1WordsSet && !alt1WordsSet.has(clean) && clean.length >= 3 && !BASIC_STOP_WORDS.has(clean)) {
-                        isMispronounced = true;
-                        reason = `Phát âm chưa rõ (độ chính xác ${Math.round(confidence * 100)}%)`;
-                    } else if (confidence < 0.58 && clean.length >= 4 && !BASIC_STOP_WORDS.has(clean)) {
-                        isMispronounced = true;
-                        reason = `Phát âm chưa rõ (độ chính xác ${Math.round(confidence * 100)}%)`;
-                    }
-                } else if (closeAlternative && confidence > 0 && confidence < 0.78 && alt1WordsSet && !alt1WordsSet.has(clean) && clean.length >= 4 && !BASIC_STOP_WORDS.has(clean)) {
-                    isMispronounced = true;
-                    reason = 'Từ phát âm dễ gây nhầm lẫn với từ khác';
-                }
-
-                return {
-                    text: word,
-                    isMispronounced,
-                    reason,
-                    pauseBefore: idx === 0 ? pauseMs : 0
+        function blobToBase64(blob) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    const dataUrl = reader.result || '';
+                    resolve(String(dataUrl).split(',')[1] || '');
                 };
+                reader.onerror = reject;
+                reader.readAsDataURL(blob);
             });
         }
 
-        // Tự động chuẩn hóa dấu câu theo ngữ pháp & cụm từ nối (KHÔNG chấm câu máy móc khi người nói ngập ngừng)
-        function applyLocalPunctuation(words) {
-            if (!Array.isArray(words) || words.length === 0) return [];
-
-            const result = words.map(w => ({
-                text: String(w.text || '').trim().replace(/[.,?!;:]+$/g, ''),
-                isMispronounced: Boolean(w.isMispronounced),
-                suggestedWord: w.suggestedWord || '',
-                reason: w.reason || '',
-                pauseBefore: w.pauseBefore || 0
-            })).filter(w => w.text.length > 0);
-
-            if (result.length === 0) return [];
-
-            const questionStarters = new Set([
-                'what', 'where', 'when', 'why', 'who', 'which', 'how',
-                'do', 'does', 'did', 'is', 'are', 'was', 'were',
-                'can', 'could', 'would', 'should', 'will', 'have', 'has'
-            ]);
-
-            // Danh sách từ nối / từ dẫn thường đứng ĐẦU CÂU (kèm độ dài cụm từ)
-            const transitionPhrases = [
-                'last but not least', 'on the other hand', 'at the same time', 'in the first place',
-                'for the first reason', 'for the second reason', 'as a matter of fact',
-                'by this way', 'in this way', 'first of all', 'second of all', 'in my opinion',
-                'in my view', 'as a result', 'as a consequence', 'for this reason', 'in other words',
-                'what is more', 'apart from that', 'not only that', 'to be honest', 'to sum up',
-                'on the contrary', 'in the end', 'that is why',
-                'in addition', 'in conclusion', 'in short', 'in general', 'for example',
-                'for instance', 'by contrast', 'after that', 'besides that', 'above all',
-                'firstly', 'secondly', 'thirdly', 'finally', 'moreover', 'furthermore',
-                'however', 'besides', 'therefore', 'overall', 'personally', 'additionally',
-                'meanwhile', 'consequently', 'nevertheless', 'nonetheless', 'otherwise'
-            ];
-
-            // Từ KHÔNG THỂ kết thúc một câu hoàn chỉnh (người nói đang ngập ngừng giữa chừng)
-            const incompleteSentenceEnders = new Set([
-                'a', 'an', 'the', 'my', 'your', 'his', 'her', 'its', 'our', 'their',
-                'this', 'that', 'these', 'those', 'some', 'any', 'many', 'much', 'very', 'really', 'so', 'too',
-                'in', 'on', 'at', 'of', 'to', 'for', 'with', 'from', 'by', 'about', 'into', 'between', 'through',
-                'and', 'or', 'but', 'because', 'if', 'when', 'while', 'although', 'though', 'since', 'unless',
-                'who', 'which', 'whom', 'whose', 'where',
-                'is', 'am', 'are', 'was', 'were', 'be', 'been', 'being',
-                'will', 'would', 'can', 'could', 'shall', 'should', 'may', 'might', 'must',
-                'have', 'has', 'had', 'do', 'does', 'did'
-            ]);
-
-            // Từ KHÔNG THỂ mở đầu câu mới chỉ vì có khoảng ngừng (vì nó đang làm vị ngữ / nối tiếp mệnh đề trước)
-            const cannotStartSentenceAfterPause = new Set([
-                'will', 'would', 'can', 'could', 'shall', 'should', 'may', 'might', 'must',
-                'is', 'am', 'are', 'was', 'were', 'be', 'been', 'being',
-                'has', 'have', 'had', 'does', 'did',
-                'and', 'or', 'but', 'so', 'yet', 'nor', 'because', 'which', 'that', 'who', 'whom', 'whose',
-                'of', 'to', 'for', 'with', 'from', 'into', 'about', 'at', 'on', 'in', 'as', 'than', 'by'
-            ]);
-
-            const commaBeforeConjunctions = new Set(['but', 'so', 'although', 'though', 'yet']);
-
-            const hasEndPunct = (str) => /[.?!]$/.test(str);
-            const hasAnyPunct = (str) => /[.,?!;:]$/.test(str);
-            const capitalizeFirst = (str) => (str ? str.charAt(0).toUpperCase() + str.slice(1) : str);
-
-            // Kiểm tra tại vị trí idx có bắt đầu một cụm từ nối đầu câu không, trả về độ dài cụm (0 nếu không)
-            const matchTransitionAt = (idx) => {
-                for (let len = 4; len >= 1; len--) {
-                    if (idx + len > result.length) continue;
-                    const phrase = result.slice(idx, idx + len).map(w => normalizeWord(w.text)).join(' ');
-                    if (transitionPhrases.includes(phrase)) {
-                        return len;
-                    }
-                }
-                return 0;
-            };
-
-            let sentenceStartIdx = 0;
-
-            const closeSentenceAt = (endIdx) => {
-                if (endIdx < 0 || endIdx >= result.length) return;
-                if (hasEndPunct(result[endIdx].text)) return;
-                const firstClean = normalizeWord(result[sentenceStartIdx]?.text || '');
-                const isQuestion = questionStarters.has(firstClean) && (endIdx - sentenceStartIdx <= 16);
-                const stripped = result[endIdx].text.replace(/[,;:]+$/, '');
-                result[endIdx].text = stripped + (isQuestion ? '?' : '.');
-            };
-
-            for (let i = 0; i < result.length; i++) {
-                const clean = normalizeWord(result[i].text);
-                const prevClean = i > 0 ? normalizeWord(result[i - 1].text) : '';
-                const wordsInCurrentSentence = i - sentenceStartIdx;
-
-                // Luôn viết hoa đại từ "I" và dạng rút gọn
-                if (clean === 'i') {
-                    result[i].text = 'I';
-                } else if (/^i'(m|d|ll|ve)$/i.test(clean)) {
-                    result[i].text = 'I' + result[i].text.slice(1);
-                }
-
-                const transitionLen = matchTransitionAt(i);
-
-                if (i > 0 && !hasEndPunct(result[i - 1].text)) {
-                    const prevCanEndSentence = !incompleteSentenceEnders.has(prevClean);
-
-                    // 1. Gặp cụm từ dẫn đầu câu (VD: "By this way", "First of all", "In addition"...) -> Chấm kết thúc câu trước
-                    if (transitionLen > 0 && wordsInCurrentSentence >= 3 && prevCanEndSentence) {
-                        closeSentenceAt(i - 1);
-                        sentenceStartIdx = i;
-                    }
-                    // 2. Chỉ chấm câu theo khoảng ngừng khi ngừng RẤT DÀI (>= 1800ms), câu trước đã đủ ý (>= 6 từ)
-                    //    và KHÔNG cắt ngang giữa chủ ngữ - động từ hoặc cụm giới từ/liên từ
-                    else if (
-                        result[i].pauseBefore >= 1800 &&
-                        wordsInCurrentSentence >= 6 &&
-                        prevCanEndSentence &&
-                        !cannotStartSentenceAfterPause.has(clean)
-                    ) {
-                        closeSentenceAt(i - 1);
-                        sentenceStartIdx = i;
-                    }
-                    // 3. Đặt dấu phẩy trước liên từ đối lập/kết quả khi mệnh đề trước đã đủ dài
-                    else if (
-                        commaBeforeConjunctions.has(clean) &&
-                        wordsInCurrentSentence >= 6 &&
-                        prevCanEndSentence &&
-                        !hasAnyPunct(result[i - 1].text)
-                    ) {
-                        result[i - 1].text = result[i - 1].text + ',';
-                    }
-                }
-
-                // Viết hoa chữ cái đầu câu
-                if (i === sentenceStartIdx) {
-                    result[i].text = capitalizeFirst(result[i].text);
-                }
-
-                // Tự động đặt dấu phẩy ngay sau cụm từ dẫn ở đầu câu (VD: "By this way, ...")
-                if (i === sentenceStartIdx && transitionLen > 0) {
-                    const endOfPhraseIdx = i + transitionLen - 1;
-                    if (endOfPhraseIdx < result.length - 1 && !hasAnyPunct(result[endOfPhraseIdx].text)) {
-                        result[endOfPhraseIdx].text = result[endOfPhraseIdx].text + ',';
-                    }
-                }
+        function base64ToBlobUrl(base64, mimeType = 'audio/webm') {
+            const binaryStr = atob(base64);
+            const len = binaryStr.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryStr.charCodeAt(i);
             }
-
-            // Đảm bảo câu cuối cùng luôn có dấu kết câu (. hoặc ?)
-            closeSentenceAt(result.length - 1);
-
-            return result;
+            return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
         }
 
-        // Tối ưu dấu câu theo ngữ pháp/trọn ý & kiểm tra lỗi phát âm theo ngữ cảnh bằng Gemini AI (tối đa 10 giây)
-        async function restorePunctuationWithAI(words, qNum = activeQNum) {
-            if (!Array.isArray(words) || words.length < 3) return null;
-
-            const MAX_TOTAL_MS = 9500; // Giới hạn cứng dưới 10 giây để không bao giờ bị treo
-            const deadline = Date.now() + MAX_TOTAL_MS;
-
-            const topicPrompt = (questionsData[String(qNum)] && (questionsData[String(qNum)].tts || questionsData[String(qNum)].main)) || '';
-
-            // Gỡ bỏ hoàn toàn dấu câu tạm trước khi gửi AI để AI phân tích ngữ pháp thuần túy, không bị lệch theo nhịp ngập ngừng
-            const cleanTokens = words.map(w => {
-                const raw = String(w.text || '').trim().replace(/[.,?!;:]+$/g, '');
-                const lower = raw.toLowerCase();
-                if (lower === 'i') return 'I';
-                if (/^i'(m|d|ll|ve)$/i.test(lower)) return 'I' + raw.slice(1);
-                return raw;
-            });
-            const indexedWords = cleanTokens.map((tok, idx) => `${idx}: ${tok}`).join('\n');
-
-            const systemPrompt = `Bạn là giám khảo chấm VSTEP Speaking. Phân tích nhanh và chính xác danh sách ${words.length} từ thô từ ASR.
-
-1. "punctuatedTokens" (mảng ĐÚNG ${words.length} phần tử, giữ nguyên từng từ gốc, KHÔNG thêm/bớt/sửa từ):
-- Chỉ chấm câu (.) khi câu trọn vẹn ý. KHÔNG chấm tách Chủ ngữ - Động từ (Sai: "the quality of life. Will be improved").
-- Từ dẫn đầu câu ("By this way", "In this way", "First of all", "Firstly", "Secondly", "Finally", "In addition", "Moreover", "However", "On the other hand", "As a result", "Therefore", "For example", "In my opinion", "In conclusion", "Overall", "Besides") -> đặt dấu chấm (.) ngay trước cụm đó, viết hoa chữ đầu cụm, thêm dấu phẩy (,) ngay sau cụm.
-
-2. "mispronouncedItems" (bắt TỪ ĐƠN hoặc CỤM 2-3 TỪ vô nghĩa/lạc nghĩa do phát âm sai bị ASR nghe nhầm):
-- Đọc hiểu nghĩa cả câu. BẤT KỲ từ hay cụm từ nào vô nghĩa trong ngữ cảnh (kể cả từ ngắn như "is", "in", "through"...) -> BẮT TẤT CẢ các index của cụm đó.
-  + VD: "going to a remote in town" -> bắt cả "remote" và "in" (suggestedWord: "mountain").
-  + VD: "and is through my mood" -> bắt cả "is" và "through" (suggestedWord: "improve").
-  + VD: "Martin town" -> bắt "Martin" ("mountain"); "first air" -> "first" ("fresh").
-- KHÔNG bắt lỗi các từ học viên phát âm đúng nhưng ngập ngừng/tự sửa ý hoặc lỗi ngữ pháp nhỏ (thiếu s/es, mạo từ) khi câu vẫn hợp nghĩa.
-- Trả về: index (0-based), suggestedWord (tiếng Anh), reason (tiếng Việt <= 12 từ).`;
-
-            const userQuery = `ĐỀ BÀI:\n${topicPrompt}\n\nCÁC TỪ NGHE ĐƯỢC (index: word):\n${indexedWords}`;
-
-            const apiKey = "";
-            // Ưu tiên gọi qua Cloudflare Worker nếu đã cấu hình URL, nếu chưa thì dùng endpoint Gemini mặc định
-            const apiUrl = CLOUDFLARE_WORKER_URL
-                ? CLOUDFLARE_WORKER_URL
-                : `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
-
-            const payload = {
-                contents: [{ parts: [{ text: userQuery }] }],
-                systemInstruction: { parts: [{ text: systemPrompt }] },
-                generationConfig: {
-                    temperature: 0.1,
-                    responseMimeType: "application/json",
-                    responseSchema: {
-                        type: "OBJECT",
-                        properties: {
-                            punctuatedTokens: {
-                                type: "ARRAY",
-                                items: { type: "STRING" }
-                            },
-                            mispronouncedItems: {
-                                type: "ARRAY",
-                                items: {
-                                    type: "OBJECT",
-                                    properties: {
-                                        index: { type: "INTEGER" },
-                                        suggestedWord: { type: "STRING" },
-                                        reason: { type: "STRING" }
-                                    },
-                                    required: ["index", "suggestedWord", "reason"]
-                                }
-                            }
-                        },
-                        required: ["punctuatedTokens", "mispronouncedItems"]
-                    }
+        async function fetchRemoteAudioForQuestion(qNum) {
+            if (remoteAudioCache[qNum]) return remoteAudioCache[qNum];
+            const fileId = remoteAudioFileIds[qNum];
+            if (!fileId || !GAS_WEB_APP_URL) return null;
+            try {
+                const res = await fetch(`${GAS_WEB_APP_URL}?action=getAudio&fileId=${encodeURIComponent(fileId)}`);
+                const json = await res.json();
+                if (json && json.status === 'success' && json.base64) {
+                    const blobUrl = base64ToBlobUrl(json.base64, json.mimeType || 'audio/webm');
+                    remoteAudioCache[qNum] = blobUrl;
+                    return blobUrl;
                 }
-            };
-
-            const delays = [500, 1000];
-            for (let attempt = 0; attempt <= delays.length; attempt++) {
-                const remainingMs = deadline - Date.now();
-                if (remainingMs <= 800) return null;
-
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), Math.min(remainingMs, 7500));
-
-                try {
-                    const response = await fetch(apiUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload),
-                        signal: controller.signal
-                    });
-                    clearTimeout(timeoutId);
-
-                    if (!response.ok) {
-                        if (attempt < delays.length && (response.status === 429 || response.status >= 500)) {
-                            const waitMs = Math.min(delays[attempt], Math.max(0, deadline - Date.now() - 1000));
-                            if (waitMs > 0) {
-                                await new Promise(r => setTimeout(r, waitMs));
-                                continue;
-                            }
-                        }
-                        return null;
-                    }
-
-                    const result = await response.json();
-                    const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-                    if (!text) return null;
-
-                    const parsed = JSON.parse(text);
-                    // Reset cờ isMispronounced cũ từ ASR để ưu tiên hoàn toàn phán đoán ngữ cảnh chính xác của AI (tránh bắt oan khi ngập ngừng)
-                    const updated = words.map(w => ({
-                        ...w,
-                        isMispronounced: false,
-                        suggestedWord: '',
-                        reason: '',
-                        aiProcessed: true
-                    }));
-
-                    if (Array.isArray(parsed.punctuatedTokens) && parsed.punctuatedTokens.length === updated.length) {
-                        for (let i = 0; i < updated.length; i++) {
-                            const tok = String(parsed.punctuatedTokens[i] || '').trim();
-                            if (tok) updated[i].text = tok;
-                        }
-                    }
-
-                    if (Array.isArray(parsed.mispronouncedItems)) {
-                        parsed.mispronouncedItems.forEach((item) => {
-                            const idx = Number(item.index);
-                            if (Number.isInteger(idx) && idx >= 0 && idx < updated.length) {
-                                updated[idx].isMispronounced = true;
-                                if (item.suggestedWord) updated[idx].suggestedWord = String(item.suggestedWord).trim();
-                                updated[idx].reason = item.reason
-                                    ? String(item.reason).trim()
-                                    : (item.suggestedWord ? `Không hợp ngữ cảnh (gợi ý: "${item.suggestedWord}")` : 'Phát âm nhầm sang từ khác');
-                            }
-                        });
-                    }
-
-                    return updated;
-                } catch (err) {
-                    clearTimeout(timeoutId);
-                    if (attempt < delays.length && (deadline - Date.now()) > 1500) {
-                        const waitMs = Math.min(delays[attempt], Math.max(0, deadline - Date.now() - 1000));
-                        if (waitMs > 0) {
-                            await new Promise(r => setTimeout(r, waitMs));
-                            continue;
-                        }
-                    }
-                    return null;
-                }
+            } catch (err) {
+                console.error('Lỗi tải âm thanh từ máy chủ:', err);
             }
             return null;
         }
@@ -1652,14 +1142,12 @@ Choose the best option and explain your reasons?`,
             latestInterimText = '';
             lastSpeechResultTime = Date.now();
             if (!SpeechRecognitionAPI) return;
-
             try {
                 speechRecognition = new SpeechRecognitionAPI();
                 speechRecognition.lang = 'en-US';
                 speechRecognition.continuous = true;
                 speechRecognition.interimResults = true;
                 speechRecognition.maxAlternatives = 3;
-
                 speechRecognition.onresult = (event) => {
                     let interimStr = '';
                     const now = Date.now();
@@ -1667,8 +1155,21 @@ Choose the best option and explain your reasons?`,
                         const res = event.results[i];
                         if (res.isFinal) {
                             const pauseMs = currentSpokenWords.length > 0 ? (now - lastSpeechResultTime) : 0;
-                            const analyzed = analyzeRecognitionResult(res, pauseMs);
-                            currentSpokenWords.push(...analyzed);
+                            const alt0 = res[0];
+                            if (alt0 && alt0.transcript) {
+                                const rawWords = alt0.transcript.trim().split(/\s+/).filter(Boolean);
+                                rawWords.forEach((word, idx) => {
+                                    const clean = normalizeWord(word);
+                                    const suggested = COMMON_MISPRONUNCIATION_MAP[clean];
+                                    currentSpokenWords.push({
+                                        text: word,
+                                        isMispronounced: Boolean(suggested),
+                                        suggestedWord: suggested || '',
+                                        reason: suggested ? `Có thể phát âm nhầm (gợi ý: "${suggested}")` : '',
+                                        pauseBefore: idx === 0 ? pauseMs : 0
+                                    });
+                                });
+                            }
                             lastSpeechResultTime = now;
                         } else if (res[0] && res[0].transcript) {
                             interimStr += res[0].transcript + ' ';
@@ -1676,23 +1177,16 @@ Choose the best option and explain your reasons?`,
                     }
                     latestInterimText = interimStr.trim();
                 };
-
                 speechRecognition.onerror = (e) => {
                     if (e.error !== 'no-speech' && e.error !== 'aborted') {
                         console.warn('SpeechRecognition error:', e.error);
                     }
                 };
-
                 speechRecognition.onend = () => {
                     if (isRecognitionActive && currentState === 'RECORDING') {
-                        try {
-                            speechRecognition.start();
-                        } catch (err) {
-                            // Trình duyệt đang chuyển trạng thái
-                        }
+                        try { speechRecognition.start(); } catch (err) {}
                     }
                 };
-
                 isRecognitionActive = true;
                 speechRecognition.start();
             } catch (err) {
@@ -1703,12 +1197,43 @@ Choose the best option and explain your reasons?`,
         function stopSpeechRecognition() {
             isRecognitionActive = false;
             if (speechRecognition) {
-                try {
-                    speechRecognition.stop();
-                } catch (err) {
-                    // Bỏ qua nếu đã dừng
-                }
+                try { speechRecognition.stop(); } catch (err) {}
             }
+        }
+
+        function applyLocalPunctuation(words) {
+            if (!Array.isArray(words) || words.length === 0) return [];
+            const result = words.map(w => ({
+                text: String(w.text || '').trim(),
+                isMispronounced: Boolean(w.isMispronounced),
+                suggestedWord: w.suggestedWord || '',
+                reason: w.reason || '',
+                pauseBefore: w.pauseBefore || 0
+            })).filter(w => w.text.length > 0);
+            if (result.length === 0) return [];
+            const hasEndPunct = (str) => /[.?!]$/.test(str);
+            const capitalizeFirst = (str) => str ? str.charAt(0).toUpperCase() + str.slice(1) : str;
+            let sentenceStartIdx = 0;
+            for (let i = 0; i < result.length; i++) {
+                const clean = normalizeWord(result[i].text);
+                if (clean === 'i') result[i].text = result[i].text.replace(/^i\b/i, 'I');
+                if (i > 0 && !hasEndPunct(result[i - 1].text)) {
+                    const prevClean = normalizeWord(result[i - 1].text);
+                    const nextClean = i < result.length - 1 ? normalizeWord(result[i + 1].text) : '';
+                    const next2Clean = i < result.length - 2 ? normalizeWord(result[i + 2].text) : '';
+                    const isPhraseStart = (clean === 'by' && nextClean === 'this' && next2Clean === 'way') ||
+                        (clean === 'first' && nextClean === 'of' && next2Clean === 'all');
+                    if (isPhraseStart && (i - sentenceStartIdx) >= 4) {
+                        result[i - 1].text = result[i - 1].text.replace(/[,;:]+$/, '') + '.';
+                        sentenceStartIdx = i;
+                    }
+                }
+                if (i === sentenceStartIdx) result[i].text = capitalizeFirst(result[i].text);
+            }
+            if (!hasEndPunct(result[result.length - 1].text)) {
+                result[result.length - 1].text = result[result.length - 1].text.replace(/[,;:]+$/, '') + '.';
+            }
+            return result;
         }
 
         function finalizeCurrentTranscript(qNum = activeQNum) {
@@ -1726,19 +1251,56 @@ Choose the best option and explain your reasons?`,
                 });
                 latestInterimText = '';
             }
-            // Luôn áp dụng ngắt dấu câu + kiểm tra ngữ cảnh cục bộ ngay lập tức
-            const punctuated = applyLocalPunctuation(words);
-            return applyContextualChecksLocal(punctuated, qNum);
+            return applyLocalPunctuation(words);
         }
 
-        function escapeHtml(str) {
-            const amp = String.fromCharCode(38);
-            return String(str)
-                .replace(/&/g, amp + 'amp;')
-                .replace(/</g, amp + 'lt;')
-                .replace(/>/g, amp + 'gt;')
-                .replace(/"/g, amp + 'quot;')
-                .replace(/'/g, amp + '#39;');
+        async function restorePunctuationWithAI(words, qNum = activeQNum) {
+            if (!Array.isArray(words) || words.length < 3) return null;
+            const endpoint = (CLOUDFLARE_WORKER_URL && CLOUDFLARE_WORKER_URL.trim())
+                ? CLOUDFLARE_WORKER_URL.trim()
+                : `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=`;
+            const topicPrompt = (questionsData[String(qNum)] && (questionsData[String(qNum)].tts || questionsData[String(qNum)].main)) || '';
+            const indexedWords = words.map((w, idx) => `${idx}: ${w.text}`).join('\n');
+            const payload = {
+                contents: [{ parts: [{ text: `ĐỀ BÀI:\n${topicPrompt}\n\nDANH SÁCH TỪ:\n${indexedWords}` }] }],
+                generationConfig: { temperature: 0.1, responseMimeType: "application/json" }
+            };
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 9500);
+            try {
+                const response = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: controller.signal
+                });
+                if (!response.ok) return null;
+                const result = await response.json();
+                const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (!text) return null;
+                const parsed = JSON.parse(text);
+                const updated = words.map(w => ({ ...w }));
+                if (Array.isArray(parsed.punctuatedTokens) && parsed.punctuatedTokens.length === updated.length) {
+                    for (let i = 0; i < updated.length; i++) {
+                        if (parsed.punctuatedTokens[i]) updated[i].text = String(parsed.punctuatedTokens[i]).trim();
+                    }
+                }
+                if (Array.isArray(parsed.mispronouncedItems)) {
+                    parsed.mispronouncedItems.forEach((item) => {
+                        const idx = Number(item.index);
+                        if (Number.isInteger(idx) && idx >= 0 && idx < updated.length) {
+                            updated[idx].isMispronounced = true;
+                            if (item.suggestedWord) updated[idx].suggestedWord = String(item.suggestedWord).trim();
+                            updated[idx].reason = item.reason ? String(item.reason).trim() : 'Không hợp ngữ cảnh';
+                        }
+                    });
+                }
+                return updated;
+            } catch (e) {
+                return null;
+            } finally {
+                clearTimeout(timeoutId);
+            }
         }
 
         function renderTranscriptReview(words) {
@@ -1747,42 +1309,24 @@ Choose the best option and explain your reasons?`,
             const errorBadge = document.getElementById('transcript-error-badge');
             const errorDetails = document.getElementById('transcript-error-details');
             if (!wrapper || !box) return;
-
             wrapper.classList.remove('hidden');
-
             if (!Array.isArray(words) || words.length === 0) {
                 if (errorBadge) errorBadge.classList.add('hidden');
-                if (errorDetails) {
-                    errorDetails.innerHTML = '';
-                    errorDetails.classList.add('hidden');
-                }
+                if (errorDetails) { errorDetails.innerHTML = ''; errorDetails.classList.add('hidden'); }
                 setPunctuationBadge('', false);
-                box.innerHTML = SpeechRecognitionAPI
-                    ? '<span class="text-tc-textSecondary italic">Không nhận diện được nội dung giọng nói trong bản thu này.</span>'
-                    : '<span class="text-tc-textSecondary italic">Trình duyệt hiện tại không hỗ trợ nhận diện giọng nói (vui lòng dùng Chrome hoặc Edge).</span>';
+                box.innerHTML = '<span class="text-tc-textSecondary italic">Không nhận diện được nội dung giọng nói trong bản thu này.</span>';
                 return;
             }
-            // Nếu đã qua AI chuẩn hóa câu & ngữ cảnh thì giữ nguyên 100% kết quả AI; nếu chưa thì dùng bộ ngắt câu & kiểm tra ngữ cảnh cục bộ
-            const isAiProcessed = words.some(w => w && w.aiProcessed);
-            const displayWords = isAiProcessed
-                ? words
-                : applyContextualChecksLocal(applyLocalPunctuation(words), activeQNum);
-
             let errorCount = 0;
             const flaggedDetails = [];
-            const html = displayWords.map((item) => {
+            box.innerHTML = words.map((item) => {
                 const rawToken = String(item.text || '');
                 if (item.isMispronounced) {
                     errorCount++;
-                    const tip = escapeHtml(item.reason || 'Phát âm chưa rõ hoặc không hợp ngữ cảnh');
+                    const tip = escapeHtml(item.reason || 'Phát âm chưa rõ');
                     const match = rawToken.match(/^(.*?)([.,?!;:]+)$/);
                     const cleanDisplay = (match && match[1]) ? match[1] : rawToken;
-                    flaggedDetails.push({
-                        word: cleanDisplay,
-                        suggested: item.suggestedWord || '',
-                        reason: item.reason || 'Phát âm chưa rõ hoặc không hợp ngữ cảnh'
-                    });
-                    // Tách dấu câu cuối từ ra ngoài khung highlight đỏ cho gọn đẹp
+                    flaggedDetails.push({ word: cleanDisplay, suggested: item.suggestedWord || '', reason: item.reason || '' });
                     if (match && match[1]) {
                         return `<span class="mispronounced-word" title="${tip}">${escapeHtml(match[1])}</span>${escapeHtml(match[2])}`;
                     }
@@ -1790,15 +1334,10 @@ Choose the best option and explain your reasons?`,
                 }
                 return escapeHtml(rawToken);
             }).join(' ');
-
-            box.innerHTML = html;
-
             if (errorDetails) {
                 if (flaggedDetails.length > 0) {
                     errorDetails.innerHTML = flaggedDetails.map((d) => {
-                        const arrowPart = d.suggested
-                            ? ` <span class="text-tc-textSecondary mx-0.5">→</span> <span class="text-green-700 font-semibold">${escapeHtml(d.suggested)}</span>`
-                            : '';
+                        const arrowPart = d.suggested ? ` <span class="text-tc-textSecondary mx-0.5">→</span> <span class="text-green-700 font-semibold">${escapeHtml(d.suggested)}</span>` : '';
                         return `<span class="inline-flex items-center text-[12px] bg-red-50/80 border border-red-200/80 text-red-700 px-2.5 py-1 rounded-lg" title="${escapeHtml(d.reason)}"><strong class="font-semibold">${escapeHtml(d.word)}</strong>${arrowPart}</span>`;
                     }).join('');
                     errorDetails.classList.remove('hidden');
@@ -1807,115 +1346,28 @@ Choose the best option and explain your reasons?`,
                     errorDetails.classList.add('hidden');
                 }
             }
-
             if (errorBadge) {
-                if (errorCount > 0) {
-                    errorBadge.textContent = `${errorCount} từ cần chú ý phát âm`;
-                    errorBadge.className = 'text-[12px] font-semibold px-2.5 py-0.5 rounded-full bg-red-50 text-red-600 border border-red-200';
-                    errorBadge.classList.remove('hidden');
-                } else {
-                    errorBadge.textContent = 'Phát âm rõ ràng';
-                    errorBadge.className = 'text-[12px] font-semibold px-2.5 py-0.5 rounded-full bg-green-50 text-green-700 border border-green-200';
-                    errorBadge.classList.remove('hidden');
-                }
+                errorBadge.textContent = errorCount > 0 ? `${errorCount} từ cần chú ý phát âm` : 'Phát âm rõ ràng';
+                errorBadge.className = errorCount > 0
+                    ? 'text-[12px] font-semibold px-2.5 py-0.5 rounded-full bg-red-50 text-red-600 border border-red-200'
+                    : 'text-[12px] font-semibold px-2.5 py-0.5 rounded-full bg-green-50 text-green-700 border border-green-200';
+                errorBadge.classList.remove('hidden');
             }
         }
 
-        // Cập nhật hiển thị khung Micro / nút Ghi âm lại ở đáy cột phải
         function updateMicBarUI() {
             const micStatusBar = document.getElementById('mic-status-bar');
             const reRecordBar = document.getElementById('re-record-bar');
-            const btnReRecord = document.getElementById('btn-re-record');
             if (!micStatusBar || !reRecordBar) return;
-
             if (window.isGraded && !isReviewMode) {
                 micStatusBar.classList.add('hidden');
                 reRecordBar.classList.remove('hidden');
                 reRecordBar.classList.add('flex');
-                if (btnReRecord) {
-                    btnReRecord.disabled = (currentState === 'PREPARING' || currentState === 'RECORDING' || currentState === 'SAVING' || currentState === 'CONNECTING');
-                }
             } else {
                 micStatusBar.classList.remove('hidden');
                 reRecordBar.classList.add('hidden');
                 reRecordBar.classList.remove('flex');
             }
-        }
-
-        // Bấm nút "Ghi âm lại" sau khi đã nộp bài (chỉ để luyện tập lại, không ảnh hưởng bài đã nộp)
-        function startPracticeReRecord() {
-            if (!window.isGraded || isReviewMode) return;
-            if (currentState === 'PREPARING' || currentState === 'RECORDING' || currentState === 'SAVING') return;
-
-            stopReading();
-            audioPlayer.pause();
-            isPracticeReRecord = true;
-            isReRecording = false;
-            resetRecordingState();
-            statusTitle.textContent = "Ghi âm lại (Luyện tập)";
-            statusTitle.className = "text-[20px] sm:text-[22px] font-bold text-tc-primaryDark mb-1";
-            statusDesc.textContent = "Nhấn nút micro để bắt đầu ghi âm lại (không ảnh hưởng kết quả đã nộp).";
-            updateMicBarUI();
-        }
-
-        // Bấm nút "Ghi âm lại" ngay sau khi ghi âm xong (trước hoặc sau khi nộp bài)
-        function handleReRecordClick() {
-            if (isReviewMode) return;
-            if (currentState === 'PREPARING' || currentState === 'RECORDING' || currentState === 'SAVING' || currentState === 'CONNECTING') return;
-
-            if (window.isGraded) {
-                startPracticeReRecord();
-                return;
-            }
-
-            stopReading();
-            audioPlayer.pause();
-            isReRecording = true;
-            isPracticeReRecord = false;
-            resetRecordingState();
-            enableRecordingBtn();
-            statusTitle.textContent = "Ghi âm lại";
-            statusTitle.className = "text-[20px] sm:text-[22px] font-bold text-tc-primaryDark mb-1";
-            statusDesc.textContent = "Nhấn nút micro để bắt đầu ghi âm lại câu này (bản thu mới sẽ thay thế bản cũ).";
-            updateMicBarUI();
-        }
-
-        // Tải danh sách giọng đọc và chọn Nữ - Tiếng Anh Ireland / UK / US
-        function loadVoices() {
-            if (!('speechSynthesis' in window)) return;
-            ttsVoices = window.speechSynthesis.getVoices();
-            if (ttsVoices.length === 0) return;
-
-            ttsSelectedVoice =
-                ttsVoices.find(v => v.lang === 'en-IE' && (v.name.includes('Female') || v.name.includes('Moira'))) ||
-                ttsVoices.find(v => v.lang === 'en-IE') ||
-                ttsVoices.find(v => v.lang === 'en-GB' && (v.name.includes('Female') || v.name.includes('Sonia') || v.name.includes('Mia') || v.name.includes('Libby') || v.name.includes('Hazel'))) ||
-                ttsVoices.find(v => v.lang === 'en-GB') ||
-                ttsVoices.find(v => v.lang === 'en-US' && (v.name.includes('Female') || v.name.includes('Zira') || v.name.includes('Samantha') || v.name.includes('Google US English'))) ||
-                ttsVoices.find(v => v.lang === 'en-US') ||
-                ttsVoices.find(v => v.lang.startsWith('en'));
-        }
-
-        if ('speechSynthesis' in window) {
-            window.speechSynthesis.onvoiceschanged = loadVoices;
-            loadVoices();
-        }
-
-        function formatTimeDisplay(seconds) {
-            if (seconds >= 60 || speakTimeLimit >= 60 || prepTimeLimit >= 60) {
-                const m = Math.floor(seconds / 60).toString().padStart(2, '0');
-                const s = (seconds % 60).toString().padStart(2, '0');
-                return `${m}:${s}`;
-            }
-            return `${seconds} giây`;
-        }
-
-        function formatTimeInfoBar(prep, speak) {
-            const formatText = (sec) => {
-                if (sec % 60 === 0) return `${sec / 60} phút`;
-                return `${sec} giây`;
-            };
-            return `Chuẩn bị ${formatText(prep)} · Nói ${formatText(speak)}`;
         }
 
         const tabs = document.querySelectorAll('.tab-btn');
@@ -1925,7 +1377,6 @@ Choose the best option and explain your reasons?`,
         let completedQuestions = new Set();
         let advanceTimer, generation = 0, readingId = 0, switching = false;
 
-        // Lưu tự động ghi chú khi người dùng nhập
         if (noteInput) {
             noteInput.addEventListener('input', (e) => {
                 if (isReviewMode) return;
@@ -1958,6 +1409,23 @@ Choose the best option and explain your reasons?`,
                     iconContainer.innerHTML = `<span class="w-2 h-2 rounded-full block ${isActive ? 'bg-white/90' : 'bg-tc-disabled'}"></span>`;
                 }
             });
+        }
+
+        function formatTimeDisplay(seconds) {
+            if (seconds >= 60 || speakTimeLimit >= 60 || prepTimeLimit >= 60) {
+                const m = Math.floor(seconds / 60).toString().padStart(2, '0');
+                const s = (seconds % 60).toString().padStart(2, '0');
+                return `${m}:${s}`;
+            }
+            return `${seconds} giây`;
+        }
+
+        function formatTimeInfoBar(prep, speak) {
+            const formatText = (sec) => {
+                if (sec % 60 === 0) return `${sec / 60} phút`;
+                return `${sec} giây`;
+            };
+            return `Chuẩn bị ${formatText(prep)} · Nói ${formatText(speak)}`;
         }
 
         async function selectQuestion(qNum) {
@@ -2804,6 +2272,7 @@ Choose the best option and explain your reasons?`,
             };
 
             mediaRecorder.onstop = async () => {
+                clearTimeout(window._stopFallbackTimer);
                 isSaving = true;
                 const recordedQNum = activeQNum;
                 const wasPractice = window.isGraded || isPracticeReRecord;
@@ -2811,12 +2280,19 @@ Choose the best option and explain your reasons?`,
 
                 // Chờ ngắn để SpeechRecognition trả về cụm từ cuối cùng trước khi chốt nội dung
                 await new Promise(r => setTimeout(r, 180));
-                const spokenTranscript = finalizeCurrentTranscript(recordedQNum);
+                let spokenTranscript = [];
+                try {
+                    spokenTranscript = finalizeCurrentTranscript(recordedQNum);
+                } catch (tErr) {
+                    console.warn("Lỗi chốt transcript:", tErr);
+                }
 
                 const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
                 const audioUrl = URL.createObjectURL(audioBlob);
 
-                stream.getTracks().forEach(track => track.stop());
+                try {
+                    stream.getTracks().forEach(track => track.stop());
+                } catch (e) {}
 
                 // Nếu là ghi âm lại sau khi đã nộp bài: CHỈ lưu tạm để nghe lại, KHÔNG ghi đè bài đã nộp
                 if (wasPractice) {
@@ -2858,58 +2334,56 @@ Choose the best option and explain your reasons?`,
                 questionTranscripts[recordedQNum] = spokenTranscript;
                 questionAudioBlobs[recordedQNum] = audioBlob;
 
+                // Chuyển ngay sang màn hình phát lại & hiển thị nội dung nghe được (không chờ DB/AI)
+                completedQuestions.add(recordedQNum);
+                updateTabsUI();
+
                 if (recordedQNum === activeQNum) {
-                    micStatusText.textContent = "Đang lưu bản ghi âm vào thiết bị...";
+                    audioPlayer.src = audioUrl;
+                    audioPlayer.classList.remove('hidden');
+                    showReviewState(false, false);
+                    micStatusText.textContent = "Đã lưu bản ghi âm an toàn";
+                    micStatusText.classList.add('text-tc-success');
                 }
 
+                if (completedQuestions.size === TOTAL_QUESTIONS) {
+                    showAllCompletedState();
+                }
+
+                let savedRecordId = null;
                 try {
                     const savedRecord = await saveRecordingToDB(recordedQNum, audioBlob, spokenTranscript);
-                    const savedRecordId = savedRecord ? savedRecord.id : null;
-
-                    completedQuestions.add(recordedQNum);
-                    updateTabsUI();
-
-                    if (recordedQNum === activeQNum) {
-                        audioPlayer.src = audioUrl;
-                        audioPlayer.classList.remove('hidden');
-                        showReviewState(false, false);
-                        micStatusText.textContent = "Đã lưu bản ghi âm an toàn";
-                        micStatusText.classList.add('text-tc-success');
-                    }
-
-                    if (completedQuestions.size === TOTAL_QUESTIONS) {
-                        showAllCompletedState();
-                    }
-
-                    // Nâng cấp ngắt dấu câu & kiểm tra lỗi phát âm theo ngữ cảnh bằng AI và lưu cập nhật vào thiết bị
-                    if (spokenTranscript.length >= 3) {
-                        if (recordedQNum === activeQNum) setPunctuationBadge('AI đang kiểm tra ngữ cảnh & dấu câu...', true);
-                        restorePunctuationWithAI(spokenTranscript, recordedQNum)
-                            .then(async (aiWords) => {
-                                if (aiWords) {
-                                    questionTranscripts[recordedQNum] = aiWords;
-                                    if (savedRecordId) {
-                                        await updateRecordingTranscriptInDB(savedRecordId, aiWords);
-                                    }
-                                    if (recordedQNum === activeQNum && currentState === 'REVIEW' && !practiceRecordings[recordedQNum]) {
-                                        renderTranscriptReview(aiWords);
-                                    }
-                                }
-                            })
-                            .catch(() => {})
-                            .finally(() => {
-                                if (recordedQNum === activeQNum) setPunctuationBadge('', false);
-                            });
-                    }
+                    savedRecordId = savedRecord ? savedRecord.id : null;
                 } catch (err) {
                     console.error("Lỗi khi lưu DB:", err);
                     if (recordedQNum === activeQNum) {
-                        micStatusText.textContent = "Lỗi khi lưu bản ghi";
+                        micStatusText.textContent = "Đã giữ bản ghi tạm (chưa lưu DB)";
                     }
                 } finally {
                     isSaving = false;
                     isReRecording = false;
                     updateMicBarUI();
+                }
+
+                // Nâng cấp ngắt dấu câu & kiểm tra lỗi phát âm theo ngữ cảnh bằng AI ở chế độ nền
+                if (spokenTranscript.length >= 3) {
+                    if (recordedQNum === activeQNum) setPunctuationBadge('AI đang kiểm tra ngữ cảnh & dấu câu...', true);
+                    restorePunctuationWithAI(spokenTranscript, recordedQNum)
+                        .then(async (aiWords) => {
+                            if (aiWords) {
+                                questionTranscripts[recordedQNum] = aiWords;
+                                if (savedRecordId) {
+                                    await updateRecordingTranscriptInDB(savedRecordId, aiWords);
+                                }
+                                if (recordedQNum === activeQNum && currentState === 'REVIEW' && !practiceRecordings[recordedQNum]) {
+                                    renderTranscriptReview(aiWords);
+                                }
+                            }
+                        })
+                        .catch(() => {})
+                        .finally(() => {
+                            if (recordedQNum === activeQNum) setPunctuationBadge('', false);
+                        });
                 }
             };
         }
@@ -3011,7 +2485,24 @@ Choose the best option and explain your reasons?`,
                 clearInterval(timerInterval);
                 isSaving = true;
                 currentState = 'SAVING';
-                mediaRecorder.stop();
+                try {
+                    mediaRecorder.stop();
+                } catch (err) {
+                    console.warn("Lỗi stop MediaRecorder:", err);
+                }
+                // Bộ đếm an toàn: nếu sau 2 giây trình duyệt vẫn không bắn sự kiện onstop thì tự giải phóng
+                clearTimeout(window._stopFallbackTimer);
+                window._stopFallbackTimer = setTimeout(() => {
+                    if (currentState === 'SAVING') {
+                        console.warn("MediaRecorder onstop quá hạn, tự động chuyển sang trạng thái xem lại.");
+                        if (typeof mediaRecorder.onstop === 'function') {
+                            mediaRecorder.onstop();
+                        } else {
+                            isSaving = false;
+                            showReviewState(true, false);
+                        }
+                    }
+                }, 2000);
             }
             speakCard.classList.remove('border', 'border-red-400', 'bg-red-50/50', 'shadow-sm');
             micContainer.classList.remove('is-recording');
